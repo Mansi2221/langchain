@@ -28,10 +28,10 @@ sources:
     resource: repo://libs/core/langchain_core/messages/tool.py
   - id: openwiki-source-498a9586e021b126ab8a8b42
     resource: repo://libs/core/langchain_core/messages/utils.py
-generated: { by: "openwiki/0.5.0", at: "2026-11-13T08:16:35.902Z" }
+generated: { by: "openwiki/0.5.0", at: "2026-11-22T08:15:27.466Z" }
 verified:
   - by: openwiki/0.5.0
-    at: 2026-11-16T08:30:18.041Z
+    at: 2026-11-22T08:15:27.466Z
 ---
 
 ## Overview
@@ -92,10 +92,26 @@ Legacy/specialized message types. `ChatMessage` is generic with a `role` field; 
 A special message type for deleting other messages from conversation history. Takes only an `id` parameter (the message ID to remove) and no content. Used in agentic workflows to prune previous turns.
 
 **Notification Metadata** (`repo://libs/core/langchain_core/messages/notification.py`)  
-Functions to mark and retrieve metadata for messages added by the agent harness (background tasks, summaries, etc.):
-- **`add_notification_metadata(message, source, data=None)`**: Marks a `HumanMessage` as added by a feature, storing source and optional feature-specific data in `additional_kwargs["lc_source"]` and `additional_kwargs["lc_data"]`. Chat model integrations omit these keys when sending to the model.
-- **`get_notification_metadata(message)`**: Retrieves the metadata, returning a `NotificationMetadata` dict with `source` (string) and optional `data` (dict if present in `additional_kwargs["lc_data"]`), or `None` if no metadata exists.
-- **`NotificationMetadata`**: TypedDict with `source` (required, e.g., `"async_subagent"`) and optional `data` dict.
+Metadata system for tracking message origins added by the agent harness (background tasks, summaries, subagent outputs, etc.):
+
+**Key Functions and Types**:
+- **`add_notification_metadata(message, source, data=None)`** (`repo://libs/core/langchain_core/messages/notification.py#L27-L73`): Marks a message (typically `HumanMessage` or `ToolMessage`) as added by a feature. Stores:
+  - `source` (required string, e.g., `"async_subagent"`, `"background_task"`) in `additional_kwargs["lc_source"]`
+  - Optional feature-specific `data` dict in `additional_kwargs["lc_data"]`
+  - Removes any previous `lc_source`/`lc_data` before updating
+  - Returns a shallow copy with the same `id`
+  - Chat model integrations automatically omit these keys when sending to the model, so they don't influence model behavior
+
+- **`get_notification_metadata(message)`** (`repo://libs/core/langchain_core/messages/notification.py#L76-L96`): Retrieves notification metadata from a message:
+  - Returns `NotificationMetadata` dict with `source` (string) and optional `data` (copy of the original dict)
+  - Returns `None` if no `lc_source` metadata exists or if `lc_source` is not a string
+
+- **`NotificationMetadata`** (TypedDict): Data structure with:
+  - `source: str` (required) — identifies the feature that added the message
+  - `data: dict[str, Any] | NotRequired` (optional) — feature-specific fields (must be JSON-serializable)
+
+**Integration with Message Operations**:
+When `merge_message_runs()` combines consecutive `HumanMessage` objects with the same content type, notification metadata is preserved: the merged message keeps the metadata of the first message and concatenates `lc_source` values from each message being merged.
 
 ### Message Chunks and Streaming
 
@@ -580,6 +596,90 @@ for chunk in chunks[1:]:
     final = final + chunk
 
 # final.tool_calls are now complete (parsed from tool_call_chunks)
+```
+
+### Tracking Message Origins with Notification Metadata
+
+Notification metadata enables agent harnesses to annotate messages added by background processes, subagents, or middleware without affecting model behavior. The agent harness can later retrieve and act on these annotations.
+
+**Example: Background Task Update**
+
+```python
+from langchain_core.messages import HumanMessage, add_notification_metadata, get_notification_metadata
+
+# A background task completes and produces a user-facing update
+task_result = HumanMessage("Background task t_42 (data fetch) finished. Retrieved 150 records.")
+
+# Mark it as added by a background task with metadata about which task
+message_with_meta = add_notification_metadata(
+    task_result,
+    source="async_subagent",
+    data={"task_id": "t_42", "status": "success", "records_count": 150}
+)
+
+# Later, retrieve metadata for decision-making
+meta = get_notification_metadata(message_with_meta)
+if meta:
+    print(f"Added by: {meta['source']}")  # "async_subagent"
+    print(f"Task ID: {meta['data']['task_id']}")  # "t_42"
+```
+
+**Example: Message Merging with Notification Metadata**
+
+When multiple messages from the same source are merged, notification metadata is preserved:
+
+```python
+from langchain_core.messages import HumanMessage, add_notification_metadata, merge_message_runs
+
+messages = [
+    add_notification_metadata(
+        HumanMessage("Summary part 1: User prefers product A."),
+        source="summary_generator",
+        data={"summary_type": "preference", "part": 1}
+    ),
+    add_notification_metadata(
+        HumanMessage("Summary part 2: User budget is $500."),
+        source="summary_generator",
+        data={"summary_type": "budget", "part": 2}
+    ),
+]
+
+# Merge consecutive HumanMessages
+merged = merge_message_runs(messages)
+# merged[0].content is now:
+#   "Summary part 1: User prefers product A.\nSummary part 2: User budget is $500."
+# merged[0].additional_kwargs["lc_source"] contains concatenated source info
+# The merged message retains metadata indicating it came from summary_generator
+
+meta = get_notification_metadata(merged[0])
+print(f"Merged messages from: {meta['source']}")  # "summary_generator"
+```
+
+**Example: Subagent Output Tracking**
+
+```python
+from langchain_core.messages import HumanMessage, ToolMessage, add_notification_metadata
+
+# A subagent produces a tool result that's formatted for the main conversation
+subagent_result = ToolMessage(
+    content="Query returned 5 matching users.",
+    tool_call_id="call_xyz"
+)
+
+# Mark it as coming from a subagent with execution context
+subagent_msg = add_notification_metadata(
+    subagent_result,
+    source="database_subagent",
+    data={"query": "SELECT * FROM users", "execution_time_ms": 42}
+)
+
+# The main model sees the content but not the metadata
+# (Chat integrations filter out lc_source/lc_data before sending to model)
+
+# Agent harness can track subagent execution
+meta = get_notification_metadata(subagent_msg)
+if meta and meta["source"] == "database_subagent":
+    print(f"Subagent execution took {meta['data']['execution_time_ms']}ms")
 ```
 
 ### Using Block Translators

@@ -1,17 +1,17 @@
 ---
-type: "Reference"
+type: "Integration Reference"
 title: "OpenAI Provider: ChatOpenAI Implementation"
-description: "Deep dive into the ChatOpenAI implementation: API client setup, message translation, tool handling, structured output, streaming, and Azure support."
+description: "Deep dive into the ChatOpenAI implementation: API client setup, message translation, tool handling, structured output, streaming, error handling, and Azure support."
 tags: ["chat-model", "openai", "tool-calling", "structured-output", "vision", "streaming", "partner-pattern", "azure"]
+verified:
+  - by: openwiki/0.5.0
+    at: 2026-11-22T08:15:27.466Z
 sources:
   - id: openwiki-source-738512768ef81ae009b097ac
     resource: repo://libs/partners/openai/langchain_openai/chat_models/base.py
   - id: openwiki-source-b65307f1d05bd74532af2eee
     resource: repo://libs/partners/openai/langchain_openai/decisions/base.py
-generated: { by: "openwiki/0.5.0", at: "2026-11-16T08:30:18.041Z" }
-verified:
-  - by: openwiki/0.5.0
-    at: 2026-11-18T08:17:15.497Z
+generated: { by: "openwiki/0.5.0", at: "2026-11-22T08:15:27.466Z" }
 ---
 
 # OpenAI Provider Implementation
@@ -30,6 +30,7 @@ The chat model hierarchy is:
 - `BaseChatOpenAI`: Abstract base supporting both Chat Completions and Responses APIs
 - `ChatOpenAI`: Concrete subclass routing between APIs based on model and parameters
 - `AzureChatOpenAI`: Azure-specific variant with authentication and deployment handling
+- `_ChatOpenAICodex`: Experimental OAuth-backed integration for ChatGPT Codex backend
 
 ## Azure OpenAI Support
 
@@ -125,12 +126,12 @@ def _stream(
 Streaming uses Server-Sent Events (SSE) over HTTP. OpenAI pushes delta updates that are assembled into complete messages. The wrapper:
 - Sets `stream=True` in the payload.
 - Optionally enables `stream_usage` to include token counts in streaming output.
-- Applies per-chunk timeout (`stream_chunk_timeout`) for async streams to detect stalled connections.
+- Applies per-chunk timeout (`stream_chunk_timeout`, default 120s) for async streams to detect stalled connections.
 - Converts raw OpenAI deltas into `ChatGenerationChunk` objects with response metadata.
 
 ### Async Methods (`_agenerate`, `_astream`)
 
-Async variants use `self.async_client` (an `AsyncOpenAI` instance) and are invoked via the same routing logic. The async path is preferred when concurrency is needed.
+Async variants use `self.async_client` (an `AsyncOpenAI` instance) and are invoked via the same routing logic. The async path is preferred when concurrency is needed. The `_astream` method applies per-chunk timeout via `_astream_with_chunk_timeout()` to detect stalled connections.
 
 ### `_llm_type` Property
 
@@ -725,7 +726,7 @@ async for chunk in model.astream(messages, stream_chunk_timeout=60.0):
 model = ChatOpenAI(model="...", stream_chunk_timeout=None)
 ```
 
-If no chunk arrives within the timeout, a `StreamChunkTimeoutError` is raised with context about the stall.
+If no chunk arrives within the timeout, a `StreamChunkTimeoutError` is raised with context about the stall. The timeout measures the gap between *parsed chunks*, not individual network packets.
 
 ### Structured Output Streaming
 
@@ -882,6 +883,36 @@ model = ChatOpenAI(model="gpt-6", use_responses_api=False)
 # Force Responses API
 model = ChatOpenAI(model="gpt-3.5-turbo", use_responses_api=True)
 ```
+
+## Token Usage and Reasoning Model Support
+
+The integration tracks token usage with support for reasoning models and cached tokens:
+
+```python
+response = model.invoke(messages)
+print(response.usage_metadata)
+# UsageMetadata(
+#     input_tokens=100,
+#     output_tokens=250,
+#     total_tokens=350,
+#     input_token_details=InputTokenDetails(
+#         cache_read=10,
+#         cache_creation=20,
+#         audio=0
+#     ),
+#     output_token_details=OutputTokenDetails(
+#         reasoning=50,  # For reasoning models
+#         audio=0
+#     )
+# )
+```
+
+**Token details tracked:**
+- **Input tokens details**: `audio_tokens`, `cache_read`, `cache_creation`
+- **Output tokens details**: `audio_tokens`, `reasoning_tokens` (for o-series reasoning models)
+- **Service tier tokens**: When using flex or priority service tiers, separate tracking for `flex_cache_read`, `flex_cache_creation`, `flex_reasoning`, etc.
+
+Reasoning tokens (from o1, o3 models) are extracted from `completion_tokens_details['reasoning_tokens']` and included in `output_token_details['reasoning']` when present.
 
 ## Configuration and Operations
 

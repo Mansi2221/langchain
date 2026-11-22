@@ -8,18 +8,24 @@ sources:
     resource: repo://libs/core/langchain_core/language_models/chat_models.py
   - id: openwiki-source-a12395e96060f062d8ec1ca2
     resource: repo://libs/partners/anthropic/langchain_anthropic/__init__.py
+  - id: openwiki-source-7de1ace618efbdfd8bacb5cb
+    resource: repo://libs/partners/anthropic/langchain_anthropic/chat_models.py
+  - id: openwiki-source-04e3ac4f56ff2adb2b02de7d
+    resource: repo://libs/partners/anthropic/pyproject.toml
   - id: openwiki-source-1e66a9da38565f8901e651f4
     resource: repo://libs/partners/openai/langchain_openai/__init__.py
+  - id: openwiki-source-0077bd234275e9a9de5e3100
+    resource: repo://libs/partners/openai/langchain_openai/chat_models/_client_utils.py
   - id: openwiki-source-738512768ef81ae009b097ac
     resource: repo://libs/partners/openai/langchain_openai/chat_models/base.py
   - id: openwiki-source-df762860acfcc6abf0ce804b
     resource: repo://libs/partners/openai/pyproject.toml
   - id: openwiki-source-86b6689572ac828885d7d4b0
     resource: repo://libs/partners/README.md
-generated: { by: "openwiki/0.5.0", at: "2026-11-06T08:17:28.425Z" }
+generated: { by: "openwiki/0.5.0", at: "2026-11-22T08:15:27.466Z" }
 verified:
   - by: openwiki/0.5.0
-    at: 2026-11-18T08:17:15.497Z
+    at: 2026-11-22T08:15:27.466Z
 ---
 
 # Partner Pattern: Provider Integration Framework
@@ -59,13 +65,14 @@ Partner packages declare dependencies on:
 - **Provider SDK**: The official client library (e.g., `openai>=2.45.0`, `anthropic>=...`).
 - **Optional extras**: For advanced features (e.g., `azure-identity` for Azure OpenAI).
 
-Example (from langchain-openai):
+Example (from langchain-openai v1.8.5):
 
 ```toml
 [project]
 name = "langchain-openai"
 dependencies = [
-    "langchain-core>=1.7.0,<2.0.0",
+    "langchain-core>=1.8.4,<2.0.0",
+    "certifi>=2024.6.2",
     "openai>=2.45.0",
     "tiktoken>=0.7.0",
 ]
@@ -74,6 +81,18 @@ dependencies = [
 azure-identity = [
     "azure-identity>=1.25.0",
     "aiohttp>=3.11.0",
+]
+```
+
+Example (from langchain-anthropic v1.7.12):
+
+```toml
+[project]
+name = "langchain-anthropic"
+dependencies = [
+    "anthropic>=0.120.0",
+    "langchain-core>=1.8.4,<2.0.0",
+    "pydantic>=2.7.4",
 ]
 ```
 
@@ -135,24 +154,28 @@ def _llm_type(self) -> str:
 
 ### Optional Streaming Support
 
-Implementing these methods enables optimized streaming paths:
+Implementing these methods enables optimized streaming paths. Without them, `stream()` and `astream()` fall back to `invoke()` and `ainvoke()` respectively:
 
 #### `_stream(messages, stop, run_manager, **kwargs) → Iterator[ChatGenerationChunk]`
 
-If not implemented, `stream()` falls back to `invoke()`. Streaming is essential for real-time UX. OpenAI's `_stream` method:
-- Sets `stream=True` on the request
-- Iterates chunks from the provider's streaming API
-- Converts each chunk to a `ChatGenerationChunk` with incremental content
-- Fires callbacks (`run_manager.on_llm_new_token()`) for each chunk
-- Handles provider errors and maps them to LangChain error classes
+Sync streaming via the provider's streaming API. Essential for real-time UX (token-by-token output). OpenAI's implementation:
+- Builds request with `stream=True`
+- Routes to either Chat Completions or Responses API based on model and payload
+- Iterates chunks from provider stream using context manager (ensures cleanup on early exit)
+- Converts each raw chunk via `_convert_chunk_to_generation_chunk()`, which:
+  - Extracts text deltas, tool call deltas (partial JSON), and usage metadata
+  - Accumulates partial JSON into complete `ToolCall` objects
+  - Returns `ChatGenerationChunk` with `tool_call_chunks` for efficient merging
+- Fires callbacks (`run_manager.on_llm_new_token()`) for token and logprobs
+- Wraps in error handling, mapping provider exceptions to LangChain error classes
 
 #### `_agenerate(messages, stop, run_manager, **kwargs) → ChatResult`
 
-Native async generation. If absent, `ainvoke` runs `_generate` in an executor. OpenAI implements this to use the `AsyncOpenAI` client for non-blocking I/O.
+Async generation (non-streaming) using the provider's async client. If absent, `ainvoke()` runs `_generate()` in an executor, blocking the event loop. OpenAI implements `_agenerate()` to use `AsyncOpenAI` and `run_in_executor()` for CPU-bound parsing.
 
 #### `_astream(messages, stop, run_manager, **kwargs) → AsyncIterator[ChatGenerationChunk]`
 
-Async streaming. OpenAI wraps its async SDK's streaming with per-chunk timeouts to prevent indefinite hangs.
+Async streaming via the provider's async streaming API. OpenAI uses `AsyncOpenAI` with per-chunk timeouts via `_astream_with_chunk_timeout()` to prevent indefinite hangs on network stalls.
 
 ## Message Conversion
 
@@ -194,13 +217,17 @@ Streaming requires incremental parsing. OpenAI's `_convert_delta_to_message_chun
 
 ### Schema Binding
 
-OpenAI's `bind_tools` accepts tools as:
-- `BaseTool` instances (from `langchain_core.tools`)
-- Pydantic models (with docstrings and field descriptions)
-- Functions (analyzed for signature and docstring)
-- Dicts (raw tool schemas)
+Partners accept tools in multiple forms and convert them to the provider's schema format using utilities from `langchain_core.utils.function_calling`:
 
-Each is converted to the provider's format via `convert_to_openai_tool()` (from `langchain_core.utils.function_calling`), which produces JSON Schema representations compatible with the provider's API.
+**OpenAI's `bind_tools(tools, tool_choice, ...)`** accepts:
+- `BaseTool` instances (from `langchain_core.tools`)
+- Pydantic models (extracted docstrings become descriptions, field annotations become schema)
+- Functions (signature and docstring analyzed to infer schema)
+- Dicts (raw JSON Schema tool definitions)
+
+Each is converted via `convert_to_openai_tool(schema)` → `{"type": "function", "function": {...JSON Schema...}}`.
+
+**Anthropic's `bind_tools(tools, tool_choice, ...)`** uses `convert_to_openai_tool()` as well, ensuring schema compatibility. The resulting tool definitions are passed to the provider's API during request construction.
 
 ### Function Calling Flow
 
@@ -383,19 +410,34 @@ OpenAI uses recorded cassettes in `tests/cassettes/` containing fixture response
 
 ## Error Mapping
 
-Partner packages should map provider-specific errors to LangChain's standardized error hierarchy (from `langchain_core.exceptions`):
+Partner packages implement error classification by mapping provider-specific exceptions to LangChain's standardized error hierarchy (from `langchain_core.exceptions`). This enables generic error handling while preserving provider context.
+
+**OpenAI implementation pattern** (`_handle_openai_bad_request`, `_handle_openai_api_error`):
 
 ```python
-# OpenAI example
-openai.BadRequestError → OpenAIInvalidRequestError(ModelInvalidRequestError)
-openai.AuthenticationError → OpenAIAuthenticationError(ModelAuthenticationError)
-openai.RateLimitError → OpenAIRateLimitError(ModelRateLimitError)
-openai.APIConnectionError → OpenAIConnectionError(ModelConnectionError)
-openai.APITimeoutError → OpenAITimeoutError(ModelTimeoutError)
-openai.NotFoundError → OpenAIModelNotFoundError(ModelNotFoundError)
+# OpenAI exception → LangChain error class (dual inheritance)
+openai.BadRequestError → OpenAIInvalidRequestError(openai.BadRequestError, ModelInvalidRequestError)
+openai.AuthenticationError → OpenAIAuthenticationError(openai.AuthenticationError, ModelAuthenticationError)
+openai.RateLimitError → OpenAIRateLimitError(openai.RateLimitError, ModelRateLimitError)
+openai.APIConnectionError → OpenAIConnectionError(openai.APIConnectionError, ModelConnectionError)
+openai.APITimeoutError → OpenAITimeoutError(openai.APITimeoutError, ModelTimeoutError)
+openai.NotFoundError → OpenAIModelNotFoundError(openai.NotFoundError, ModelNotFoundError)
+openai.InternalServerError → OpenAIAPIError(openai.InternalServerError, ModelAPIError)
+openai.PermissionDeniedError → OpenAIPermissionDeniedError(openai.PermissionDeniedError, ModelPermissionDeniedError)
 ```
 
-Subclasses inherit from both the provider's exception and LangChain's abstract class, allowing framework code to catch errors generically while preserving provider context.
+**Anthropic follows the same dual-inheritance pattern**, allowing code like:
+
+```python
+try:
+    result = model.invoke(input)
+except ModelRateLimitError:  # Catches both OpenAI and Anthropic rate limits
+    wait_and_retry()
+except ModelAuthenticationError:  # Provider-agnostic auth failures
+    refresh_credentials()
+```
+
+Specialized subclasses preserve provider details: `raise OpenAIAuthenticationError(message=..., response=..., body=...)` retains the OpenAI exception's HTTP context while signaling `ModelAuthenticationError` to framework code. Context overflow (input exceeding model's context window) receives special handling—both provider-specific detection patterns and the generic `ContextOverflowError` base class are used.
 
 ## Model Profiles
 
@@ -423,23 +465,33 @@ if model.profile and model.profile.get("tool_calling"):
 
 ## Async Support
 
-Partner implementations should provide native async variants where possible:
+Partner implementations provide native async variants for efficiency:
 
-- **`_agenerate()`**: Async generation using the provider's async client
-- **`_astream()`**: Async streaming with proper timeout handling
-- **Callable API keys**: Support `Callable[[], Awaitable[str]]` for async key fetching
+- **`_agenerate(messages, stop, run_manager, **kwargs) → ChatResult`**: Async generation using the provider's async client (e.g., `openai.AsyncOpenAI`, `anthropic.AsyncAnthropic`). If not implemented, `ainvoke` falls back to running `_generate` in an executor, which blocks the event loop.
+- **`_astream(messages, stop, run_manager, **kwargs) → AsyncIterator[ChatGenerationChunk]`**: Async streaming that yields chunks incrementally without blocking.
+- **Callable API keys**: Support `Callable[[], Awaitable[str]]` for async key fetching, enabling secrets managers and runtime credential refresh.
 
-OpenAI's async implementation uses `openai.AsyncOpenAI` and includes per-chunk streaming timeouts (`stream_chunk_timeout`) to prevent indefinite hangs on stalled streams.
+**OpenAI timeout pattern**: OpenAI wraps async streaming with per-chunk timeouts via `_astream_with_chunk_timeout(response, timeout, model_name)`. This prevents indefinite hangs if the provider stalls mid-stream:
+- Each chunk retrieval is bounded by `stream_chunk_timeout` (configurable, defaults to reasonable value)
+- On timeout, raises `StreamChunkTimeoutError` with context: model name, chunks received, timeout value
+- Structured logging fires at WARNING level for observability in aggregate systems
+- The underlying httpx connection is explicitly closed on timeout for immediate resource cleanup
+
+This pattern is essential for production systems where network conditions may cause stalled streams.
 
 ## Version & Compatibility Management
 
 Partners manage compatibility across:
-1. **langchain-core versions**: Ensure dependency bounds match breaking changes
-2. **Provider SDK versions**: Pin to avoid upstream API changes
-3. **Python versions**: Declare supported Python ranges (e.g., `>=3.10`)
-4. **Model evolution**: Detect model capabilities and adapt behavior (e.g., strict mode support, Responses API availability)
+1. **langchain-core versions**: Declare strict bounds to avoid incompatible API changes (e.g., `>=1.8.4,<2.0.0`)
+2. **Provider SDK versions**: Pin minimum versions to ensure feature availability (e.g., `openai>=2.45.0`, `anthropic>=0.120.0`)
+3. **Python versions**: Declare supported ranges in `requires-python` (e.g., `>=3.11.0,<4.0.0` for OpenAI and Anthropic)
+4. **Model evolution**: Detect runtime model capabilities and adapt behavior (e.g., Responses API routing for gpt-5-pro, temperature constraints for o1 models)
 
-OpenAI uses validators to detect model capabilities (e.g., `validate_temperature` for o1/gpt-5 models) and warnings to guide users toward compatible alternatives.
+OpenAI's implementation detects model capabilities at construction time:
+- **Responses API routing**: Models starting with `"gpt-5-"` or `"codex"` automatically use the Responses API instead of Chat Completions
+- **Temperature validation**: O1 and specialized reasoning models reject non-zero temperature; validators warn and constrain values
+- **Structured output support**: Runtime checks confirm model supports `json_schema` mode before allowing those methods
+- **Tool strict mode**: Models are checked for schema strictness compatibility before enforcing strict tool definitions
 
 ## Extension Boundary
 
